@@ -8,6 +8,8 @@ namespace SehensWerte.Controls.Sehens
     {
         private IPaintTrace? m_PictureInPicture;
         protected bool SnapshotReprojectionRequired = true;
+        // Wine's GdipWidenPath lacks round joins: it logs a fixme per wide-pen draw and falls back to bevel anyway
+        private static readonly bool s_RunningOnWine = SehensWerte.Utils.Process.RunningOnWine();
 
         ////////////////////////////////////////////
         // helpers
@@ -207,7 +209,7 @@ namespace SehensWerte.Controls.Sehens
             {
                 pen.StartCap = LineCap.Round;
                 pen.EndCap = LineCap.Round;
-                pen.LineJoin = LineJoin.Round;
+                pen.LineJoin = s_RunningOnWine ? LineJoin.Bevel : LineJoin.Round;
                 pen.MiterLimit = 1f;
             }
             return pen;
