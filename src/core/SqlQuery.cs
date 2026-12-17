@@ -165,7 +165,16 @@ namespace SehensWerte.Utils
                 }
             }
             name = name == "(" ? fullClause.ToString() : name;
-            return Regex.Replace(name.Trim(), @"\s*([,()])\s*", "$1"); // remove extra spaces
+            string result;
+            if (name.Length >= 2 && name[0] == '"' && name[^1] == '"')
+            {
+                result = name[1..^1].Replace("\"\"", "\""); // a quoted alias names the column without its quotes
+            }
+            else
+            {
+                result = Regex.Replace(name.Trim(), @"\s*([,()])\s*", "$1"); // remove extra spaces
+            }
+            return result;
         }
 
         private static string functionName(Queue<string> tokens, StringBuilder? sum = null)
@@ -351,6 +360,53 @@ namespace SehensWerte.Utils
             string a = value.Replace("\\n", "\n").Replace("\n", "\r\n");
             return unescapeBackslash ? a.Replace("\\\\", "\\") : a;
         }
+
+        // Under every earth radius in use, so the box always contains the km circle
+        private const double GeoKmPerDegree = 111.0;
+
+        // Bounding box in degrees round a point: bare column comparisons, so a btree index on the columns can serve it
+        public static string GeoBox(string latColumn, string lonColumn, double lat, double lon, double km)
+        {
+            double dLat = km / GeoKmPerDegree;
+            // widest at the box edge nearest the pole; a box over the pole spans every longitude
+            double edgeLat = Math.Abs(lat) + dLat;
+            double dLon = edgeLat >= 90 ? 180 : dLat / Math.Cos(edgeLat * Math.PI / 180);
+            string result = string.Format(CultureInfo.InvariantCulture,
+                "{0} between {1:F4} and {2:F4}", latColumn, lat - dLat, lat + dLat);
+            double west = lon - dLon;
+            double east = lon + dLon;
+            if (dLon < 180 && west >= -180 && east <= 180)
+            {
+                result += string.Format(CultureInfo.InvariantCulture,
+                    " and {0} between {1:F4} and {2:F4}", lonColumn, west, east);
+            }
+            else if (dLon < 180)
+            {
+                // over the antimeridian the box is two longitude ranges
+                result += string.Format(CultureInfo.InvariantCulture,
+                    " and ({0} >= {1:F4} or {0} <= {2:F4})", lonColumn,
+                    west < -180 ? west + 360 : west, east > 180 ? east - 360 : east);
+            }
+            return result;
+        }
+
+        // Great-circle km from a point to the columns; no index can serve it, so pair it with GeoBox
+        public static string GeoDistanceKm(string latColumn, string lonColumn, double lat, double lon)
+        {
+            // clamped: rounding puts a point's distance to itself just outside acos's domain, which postgres rejects
+            return string.Format(CultureInfo.InvariantCulture,
+                "(acos(least(1, greatest(-1, sin(radians({0})) * sin(radians({2:F7}))"
+                + " + cos(radians({0})) * cos(radians({2:F7}))"
+                + " * cos(radians({3:F7}) - radians({1}))))) * 6370.0)",
+                latColumn, lonColumn, lat, lon);
+        }
+
+        // Rows within km of a point: the box finds them by index, the distance trims its corners
+        public static string GeoWithin(string latColumn, string lonColumn, double lat, double lon, double km)
+        {
+            return string.Format(CultureInfo.InvariantCulture, "{0} and {1} < {2:F3}",
+                GeoBox(latColumn, lonColumn, lat, lon, km), GeoDistanceKm(latColumn, lonColumn, lat, lon), km);
+        }
     }
 
     [TestClass]
@@ -374,7 +430,9 @@ namespace SehensWerte.Utils
                 -123.456,
                 5,
                 0.5,
-                .5
+                .5,
+                doc ->> 'key' as ""other_table.json_key"",
+                ""say """"hi""""""
             from table_name
             things following table name
             commit tran t1;
@@ -396,7 +454,9 @@ namespace SehensWerte.Utils
             "-123.456",
             "5",
             "0.5",
-            ".5"
+            ".5",
+            "other_table.json_key",
+            "say \"hi\""
                 });
 
         }
@@ -691,6 +751,45 @@ newline and "" and ''.'", ",",
                 Assert.AreEqual(expectedTokens[loop], tokenList[loop], $"Expected '{expectedTokens[loop]}', got '{tokenList[loop]}'.");
             }
             Assert.AreEqual(expectedTokens.Count, tokenList.Count);
+        }
+
+        [TestClass]
+        public class GeoTests
+        {
+            [TestMethod]
+            public void GeoBoxWidensLongitudeWithLatitude()
+            {
+                Assert.AreEqual("t.lat between -0.9009 and 0.9009 and t.lon between 9.0990 and 10.9010",
+                    SqlQuery.GeoBox("t.lat", "t.lon", 0, 10, 100));
+                Assert.AreEqual("lat between 59.0991 and 60.9009 and lon between 8.1475 and 11.8525",
+                    SqlQuery.GeoBox("lat", "lon", 60, 10, 100));
+            }
+
+            [TestMethod]
+            public void GeoBoxWrapsOverTheAntimeridian()
+            {
+                Assert.AreEqual("lat between -0.9009 and 0.9009 and (lon >= 178.9990 or lon <= -179.1990)",
+                    SqlQuery.GeoBox("lat", "lon", 0, 179.9, 100));
+                Assert.AreEqual("lat between -0.9009 and 0.9009 and (lon >= 179.1990 or lon <= -178.9990)",
+                    SqlQuery.GeoBox("lat", "lon", 0, -179.9, 100));
+            }
+
+            [TestMethod]
+            public void GeoBoxOverThePoleHasNoLongitudeLimit()
+            {
+                Assert.AreEqual("lat between 88.8991 and 90.7009", SqlQuery.GeoBox("lat", "lon", 89.8, 10, 100));
+            }
+
+            [TestMethod]
+            public void GeoWithinIsTheBoxThenTheCircle()
+            {
+                Assert.AreEqual(
+                    "lat between -0.4505 and 0.4505 and lon between 9.5495 and 10.4505"
+                    + " and (acos(least(1, greatest(-1, sin(radians(lat)) * sin(radians(0.0000000))"
+                    + " + cos(radians(lat)) * cos(radians(0.0000000))"
+                    + " * cos(radians(10.0000000) - radians(lon))))) * 6370.0) < 50.000",
+                    SqlQuery.GeoWithin("lat", "lon", 0, 10, 50));
+            }
         }
 
         [TestClass]
